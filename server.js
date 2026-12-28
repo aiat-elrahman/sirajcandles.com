@@ -30,6 +30,8 @@ import trackingRoutes from './routes/trackingRoutes.js';
 import pushRoutes from './routes/pushRoutes.js'; // rebuilt — see routes/pushRoutes.js
 import pageRoutes from './routes/pageRoutes.js'; // FAQ/Shipping/Returns/Terms/Privacy — built but was never mounted
 import landingRoutes from './routes/landingRoutes.js'; // campaign landing pages
+import notificationRoutes from './routes/notificationRoutes.js'; // order alerts (Telegram/push/reminders)
+import { startOrderReminders } from './services/orderReminders.js';
 import { requireAdmin } from './middleware/authMiddleware.js';
 dotenv.config();
 
@@ -140,6 +142,7 @@ app.use('/api/tracking', trackingRoutes);
 app.use('/api/push',     pushRoutes);
 app.use('/api/pages',    pageRoutes);
 app.use('/api/landing',  landingRoutes);
+app.use('/api/notifications', notificationRoutes);
 // ============================================
 // HEALTH CHECK
 // ============================================
@@ -406,6 +409,7 @@ mongoose
     app.listen(PORT, () =>
       console.log(`🚀 Server running on port ${PORT}`)
     );
+    startOrderReminders();
   })
   .catch((err) => {
     console.error("❌ MongoDB connection failed:", err.message);
