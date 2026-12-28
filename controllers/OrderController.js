@@ -2,7 +2,7 @@ import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import Discount from "../models/Discount.js";
 import nodemailer from "nodemailer";
-import { sendPushToAll } from "../routes/pushRoutes.js";
+import { notifyNewOrder } from "../services/notifier.js";
 import SiteSettings from "../models/SiteSettings.js";
 import { sendMetaPurchase } from "../services/metaConversions.js";
 
@@ -111,6 +111,34 @@ const sendEmailNotification = async (order) => {
 };
 
 
+// A bundle has NO stock of its own: whether it can be sold depends only on the products linked
+// inside it (burner, wax melts, ...). This checks every linked slot WITHOUT changing anything and
+// returns a customer-friendly message for the first problem, or null if the bundle can be sold.
+const findBundleStockProblem = async (product, item) => {
+    const label = product.bundleName || product.name_en || product.name || 'This bundle';
+    const qty = Number(item.quantity) || 1;
+    for (const bItem of (product.bundleItems || [])) {
+        if (!bItem.linkedProductId) continue;
+        const linkedProd = await Product.findById(bItem.linkedProductId);
+        if (!linkedProd) continue;
+        const slotName = bItem.subProductName || linkedProd.name_en || linkedProd.name;
+        if (linkedProd.variants && linkedProd.variants.length > 0) {
+            let matched = null;
+            for (const custString of (item.customization || [])) {
+                matched = linkedProd.variants.find(v => String(custString).includes(v.variantName));
+                if (matched) break;
+            }
+            if (!matched) return `Please choose an option for "${slotName}" in ${label} and try again.`;
+            const available = matched.stockOnline !== undefined ? matched.stockOnline : matched.stock;
+            if (available < qty) return `Sorry, "${slotName}" (${matched.variantName}) in ${label} just sold out. Please pick another option.`;
+        } else {
+            const available = linkedProd.stockOnline !== undefined ? linkedProd.stockOnline : linkedProd.stock;
+            if (available < qty) return `Sorry, "${slotName}" in ${label} just sold out.`;
+        }
+    }
+    return null;
+};
+
 // --- 1. CREATE ORDER (User Side) ---
 export const createOrder = async (req, res) => {
     try {
@@ -130,6 +158,18 @@ export const createOrder = async (req, res) => {
         if (!items || items.length === 0) {
             console.error("Order failed: No items provided");
             return res.status(400).json({ message: "No order items provided" });
+        }
+
+        // Check every bundle's linked products first, so a problem is reported before anything is deducted.
+        for (const item of items) {
+            const p = await Product.findById(item.productId);
+            if (p && p.productType === 'Bundle') {
+                const problem = await findBundleStockProblem(p, item);
+                if (problem) {
+                    console.error(`Order failed: ${problem}`);
+                    return res.status(400).json({ message: problem });
+                }
+            }
         }
 
         let calculatedSubtotal = 0;
@@ -173,6 +213,10 @@ export const createOrder = async (req, res) => {
                 // Also sync main stock so listing page reflects reality
                 product.stock = product.variants.reduce((sum, v) => sum + (v.stockOnline !== undefined ? v.stockOnline : v.stock), 0);
 
+            } else if (product.productType === 'Bundle') {
+                // Bundles have no stock of their own (the admin form has no stock field for them).
+                // Availability was already verified from the linked products above, and the linked
+                // products' stock is deducted further down.
             } else {
                 // --- Simple product, no variants ---
                 const stockAvailable = product.stockOnline !== undefined ? product.stockOnline : product.stock;
@@ -288,13 +332,8 @@ export const createOrder = async (req, res) => {
         console.log("✅ ORDER SAVED SUCCESSFULLY! ID:", createdOrder._id);
 
         // Fire notifications — non-blocking, never delay the customer response
-        sendTelegramNotification(createdOrder).catch(e => console.error('Telegram error:', e));
+        notifyNewOrder(createdOrder).catch(e => console.error('Order alert error:', e));
         sendEmailNotification(createdOrder).catch(e => console.error('Email error:', e));
-        sendPushToAll({
-            title: 'New Order! 🎉',
-            body: `${createdOrder.customerInfo?.name || 'Someone'} — ${createdOrder.totalAmount.toFixed(2)} EGP`,
-            url: '/admin-upload'
-        }).catch(e => console.error('Push notification error:', e));
 
         // Server-side Meta Purchase (deduplicated with the browser pixel by event id = order id).
         // Fire-and-forget: it can never delay or fail the customer's order.
